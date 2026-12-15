@@ -1823,7 +1823,8 @@ const loadPlates = async (options = {}) => {
     platesSource = 'json';
     const url = bustCache ? `./data/plates.json?v=${Date.now()}` : './data/plates.json';
     const res = await fetch(url);
-    plates = ensureRequiredPlateEntries(await res.json());
+    const manifest = await res.json();
+    plates = ensureRequiredPlateEntries(Array.isArray(manifest) ? manifest : manifest?.files);
   } else {
     plates = ensureRequiredPlateEntries(plates);
   }
@@ -7734,6 +7735,112 @@ const clampCrop = (obj, crop) => {
   return { x, y, w, h };
 };
 
+const boxPageSize = 12;
+let boxPage = 0;
+let inspectedObject = null;
+let inspectedIndex = null;
+const kit = document.getElementById('shape-kit');
+const kind = document.getElementById('shape-kind');
+const steps = document.getElementById('shape-steps');
+const applyShape = document.getElementById('shape-apply');
+const shapeFor = obj => window.JumpmapHitboxUtils.obstacleShape(
+  kind.value, getObjectHitboxBounds(obj), steps.valueAsNumber
+);
+const shapeLocked = obj => obj.locked || obj.hitboxes.some(box => box.locked);
+
+function previewShape() {
+  if (!kit.open) return;
+  const obj = getSelected();
+  if (!obj) return;
+  document.getElementById('step-picker').hidden = kind.value !== 'stairs';
+  const boxes = shapeFor(obj);
+  const {x,y,w,h} = getObjectHitboxBounds(obj);
+  const svg = document.getElementById('shape-preview');
+  svg.setAttribute('viewBox', [x,y,w,h].join(' '));
+  const previewKey = JSON.stringify([obj.sprite, x,y,w,h,kind.value,steps.value, getSpriteMetaSize(obj.sprite)]);
+  if (svg.dataset.previewKey !== previewKey) {
+    svg.dataset.previewKey = previewKey;
+    drawShapePreview(svg, obj, boxes);
+  }
+  const locked = shapeLocked(obj);
+  const missingBounds = !obj.crop && !hasReliableSpriteBounds(obj.sprite);
+  applyShape.disabled = locked || missingBounds || !boxes.length;
+  const slope = Math.atan2(h,w) * 180 / Math.PI;
+  const steep = ['rise','fall'].includes(kind.value) && !obj.rotation && !obj.flipV
+    && slope > state.physics.walkableSlopeMaxAngle;
+  document.getElementById('shape-note').textContent = locked ? '잠긴 물체나 히트박스가 있습니다.'
+    : missingBounds ? '원본 이미지의 크기를 확인할 수 없습니다.'
+    : !boxes.length ? '가로·세로 픽셀 이내에서 2~12단을 선택하세요.'
+    : '기존 ' + obj.hitboxes.length + '개 → ' + boxes.length + '개 · ' + w + ' × ' + h + ' px'
+      + (steep ? ' · 경사 ' + slope.toFixed(1) + '°가 걷기 한도를 넘습니다.' : '');
+  applyShape.textContent = obj.hitboxes.length ? '이 물체의 히트박스 교체' : '히트박스 만들기';
+}
+function drawShapePreview(svg, obj, boxes) {
+  svg.replaceChildren();
+  const size = getSpriteMetaSize(obj.sprite);
+  if (size && !isTextureSprite(obj.sprite)) {
+    const image = document.createElementNS('http://www.w3.org/2000/svg','image');
+    image.setAttribute('href', getSpriteSourcePath(obj.sprite));
+    image.setAttribute('width',size.w);
+    image.setAttribute('height',size.h);
+    svg.appendChild(image);
+  }
+  for (const box of boxes) {
+    const polygon = document.createElementNS('http://www.w3.org/2000/svg','polygon');
+    const points = box.points || [{x:0,y:0},{x:box.w,y:0},{x:box.w,y:box.h},{x:0,y:box.h}];
+    polygon.setAttribute('points',points.map(p => [p.x+box.x,p.y+box.y].join(',')).join(' '));
+    svg.appendChild(polygon);
+  }
+
+}
+kit.addEventListener('toggle', previewShape);
+kind.addEventListener('change', previewShape);
+steps.addEventListener('input', previewShape);
+applyShape.addEventListener('click', () => {
+  const obj = getSelected();
+  if (!obj || shapeLocked(obj) || (!obj.crop && !hasReliableSpriteBounds(obj.sprite))) return;
+  const boxes = shapeFor(obj);
+  if (!boxes.length) return;
+  if (obj.hitboxes.length && !confirm('선택한 물체의 히트박스 ' + obj.hitboxes.length + '개를 교체할까요? 실행 취소로 복원할 수 있습니다.')) return;
+  pushHistory();
+  obj.hitboxes = boxes;
+  setHitboxSelection([0], 0);
+  state.boxGuidesVisible = state.showHitboxes = true;
+  state.selectionTarget = state.selectedSpecial = 'hitbox';
+  state.selectionAction.hitbox = 'move';
+  boxPage = 0;
+  renderWorld();
+  syncProperties();
+});
+const boxNumber = document.getElementById('box-number');
+function jumpToBox() {
+  const obj = getSelected();
+  const idx = boxNumber.valueAsNumber - 1;
+  if (!obj || !Number.isInteger(idx) || !obj.hitboxes[idx]) {
+    boxNumber.focus();
+    boxNumber.reportValidity();
+    return;
+  }
+  boxPage = Math.floor(idx / boxPageSize);
+  setHitboxSelection([idx], idx);
+  state.boxGuidesVisible = state.showHitboxes = true;
+  state.selectionTarget = state.selectedSpecial = 'hitbox';
+  renderWorld();
+  syncProperties();
+}
+boxNumber.required = true;
+boxNumber.addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    jumpToBox();
+  }
+});
+document.getElementById('box-go').addEventListener('click', jumpToBox);
+const prevBoxPage = document.getElementById('box-prev');
+const nextBoxPage = document.getElementById('box-next');
+prevBoxPage.addEventListener('click', () => { boxPage--; syncProperties(); });
+nextBoxPage.addEventListener('click', () => { boxPage++; syncProperties(); });
+
 const syncProperties = () => {
   ensureSelectionCoherence();
   updateSelectionActionButtons();
@@ -7886,7 +7993,8 @@ const syncProperties = () => {
     els.hitboxToggle.disabled = !guidesVisible;
   }
   if (els.clearAllHitboxes) {
-    els.clearAllHitboxes.disabled = !Array.isArray(selected.hitboxes) || !selected.hitboxes.length;
+    els.addHitbox.disabled = !!selected.locked;
+    els.clearAllHitboxes.disabled = !selected.hitboxes.length || shapeLocked(selected);
   }
   if (els.applyHitboxPreset) {
     const profile = getSpriteProfile(selected.sprite);
@@ -7906,7 +8014,26 @@ const syncProperties = () => {
 
   els.hitboxList.innerHTML = '';
   const selectedHitboxSet = new Set(getSelectedHitboxIndices(selected));
-  selected.hitboxes.forEach((hb, idx) => {
+  previewShape();
+  const count = selected.hitboxes.length;
+  const last = Math.max(0, Math.ceil(count / boxPageSize) - 1);
+  if (selected !== inspectedObject || inspectedIndex !== state.selectedHitboxIndex) {
+    boxNumber.value = '';
+    inspectedObject = selected;
+    inspectedIndex = state.selectedHitboxIndex;
+    boxPage = Math.floor((inspectedIndex ?? 0) / boxPageSize);
+  }
+  boxPage = Math.max(0, Math.min(last, boxPage));
+  const start = boxPage * boxPageSize;
+  prevBoxPage.disabled = !boxPage;
+  nextBoxPage.disabled = boxPage === last;
+  boxNumber.max = String(count);
+  document.getElementById('box-jump').hidden = count <= boxPageSize;
+  document.getElementById('box-nav').hidden = count <= boxPageSize;
+  document.getElementById('box-range').textContent =
+    (start + 1) + '–' + Math.min(start + boxPageSize, count) + ' / ' + count;
+  selected.hitboxes.slice(start, start + boxPageSize).forEach((hb, offset) => {
+    const idx = start + offset;
     const isPoly = isPolygonHitbox(hb);
     const item = document.createElement('div');
     const isPrimary = state.selectedHitboxIndex === idx;
@@ -7935,8 +8062,21 @@ const syncProperties = () => {
       renderWorld();
       syncProperties();
     });
+    const readOnly = !!(selected.locked || hb.locked);
+    const title = document.createElement('strong');
+    title.textContent = '#' + (idx + 1) + (isPoly ? ' 다각형' : ' 사각형') + (readOnly ? ' · 잠김' : '');
+    item.prepend(title);
     item.querySelectorAll('input').forEach((input) => {
-      input.addEventListener('input', () => {
+      input.disabled ||= readOnly;
+      const names = { x:'가로 위치', y:'세로 위치', w:'너비', h:'높이', rotation:'회전각' };
+      input.setAttribute('aria-label', title.textContent + ' ' + names[input.dataset.field]);
+      input.title = names[input.dataset.field];
+      input.addEventListener('change', () => {
+        if (selected.locked || hb.locked || !Number.isFinite(input.valueAsNumber)) {
+          input.value = hb[input.dataset.field] ?? 0;
+          return;
+        }
+        pushHistory();
         const field = input.dataset.field;
         const numeric = Number(input.value);
         if (field === 'rotation') {
@@ -7952,7 +8092,7 @@ const syncProperties = () => {
           }
           const normalized = clampHitboxToObjectBounds(selected, next);
           if (isPolygonHitbox(hb) && isPolygonHitbox(normalized)) {
-            selected.hitboxes[idx] = normalized;
+            Object.assign(hb, normalized);
           } else {
             hb.x = normalized.x;
             hb.y = normalized.y;
@@ -7962,13 +8102,20 @@ const syncProperties = () => {
           const current = selected.hitboxes[idx] || hb;
           input.value = current[field];
         }
+        // Keep the input row mounted so Tab and pointer focus survive a commit.
+        item.querySelectorAll('input').forEach(field => {
+          field.value = hb[field.dataset.field] ?? 0;
+        });
         renderWorld();
-        syncProperties();
       });
     });
+    item.querySelector('[data-remove]').disabled = readOnly;
     item.querySelector('[data-remove]').addEventListener('click', () => {
+      if (selected.locked || hb.locked) return;
+      pushHistory();
+      const previous = getSelectedHitboxIndices(selected);
       selected.hitboxes.splice(idx, 1);
-      const nextIndices = getSelectedHitboxIndices(selected).filter((index) => index !== idx).map((index) => (index > idx ? index - 1 : index));
+      const nextIndices = previous.filter((index) => index !== idx).map((index) => (index > idx ? index - 1 : index));
       setHitboxSelection(nextIndices, nextIndices[nextIndices.length - 1] ?? null);
       renderWorld();
       syncProperties();
@@ -9862,7 +10009,8 @@ els.saveDefaultScale.addEventListener('click', () => {
 
 els.addHitbox.addEventListener('click', () => {
   const selected = getSelected();
-  if (!selected) return;
+  if (!selected || selected.locked) return;
+  pushHistory();
   const bounds = getObjectHitboxBounds(selected);
   const next = clampHitboxToObjectBounds(selected, {
     x: bounds.x,

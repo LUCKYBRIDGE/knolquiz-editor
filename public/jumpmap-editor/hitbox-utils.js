@@ -112,7 +112,29 @@
     return { list, changed };
   };
 
+  // All coordinates are crop-local until the final translation into sprite space.
+  const obstacleShape = (kind, { x, y, w, h }, steps = 4) => {
+    if (![x,y,w,h].every(Number.isSafeInteger) || w < 1 || h < 1) return [];
+    const box = { x, y, w, h, rotation: 0, locked: false };
+    if (kind === 'block') return [box];
+    if (kind === 'ledge') return [{ ...box, h: Math.max(1, Math.round(h / 6)) }];
+    if (kind === 'rise' || kind === 'fall') {
+      const points = kind === 'rise'
+        ? [{x:0,y:h}, {x:w,y:0}, {x:w,y:h}]
+        : [{x:0,y:0}, {x:w,y:h}, {x:0,y:h}];
+      return [{ ...box, type: 'polygon', points }];
+    }
+    if (kind !== 'stairs' || !Number.isInteger(steps) || steps < 2 || steps > Math.min(12,w,h)) return [];
+    // Round shared boundaries, never individual widths (no gaps at odd sizes).
+    return Array.from({length:steps}, (_,i) => {
+      const left = Math.round(w * i / steps);
+      const height = Math.round(h * (i+1) / steps);
+      return { ...box, x:x+left, y:y+h-height, w:Math.round(w*(i+1)/steps)-left, h:height };
+    });
+  };
+
   window.JumpmapHitboxUtils = {
+    obstacleShape,
     cloneHitboxes,
     normalizePolygonPoints,
     normalizePolygonEdgeSlip,
