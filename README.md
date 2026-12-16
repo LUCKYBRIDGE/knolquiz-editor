@@ -27,3 +27,7 @@ node scripts/jumpmap-publish-runtime-map.mjs --runtime-repo ../knolquiz-runtime
 ## Operations Notes
 
 - Repo/remote/publish 운영 메모: `docs/repo-operations.md`
+
+## 위인 점프맵 개발
+
+[개발 계획](docs/engine-plan.md) · [작업과 검증 기록](docs/engine-log.md)

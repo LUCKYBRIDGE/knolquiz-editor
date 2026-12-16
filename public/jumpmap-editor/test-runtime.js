@@ -1,4 +1,23 @@
 (function initJumpmapTestRuntime() {
+  // Match the game clock. Count elapsed ticks independently of display refresh.
+  const createPhysicsClock = () => {
+    let last = null;
+    let credit = 0;
+    return {
+      reset() { last = null; credit = 0; },
+      advance(ms) {
+        if (!Number.isFinite(ms)) return 0;
+        if (last === null) { last = ms; return 0; }
+        if (ms <= last) return 0;
+        credit = Math.min(6, credit + (ms - last) * 60 / 1000);
+        last = ms;
+        const count = Math.floor(credit + 1e-9);
+        credit = Math.max(0, credit - count);
+        return count;
+      }
+    };
+  };
+
   const create = (deps) => {
     const {
       state,
@@ -97,6 +116,7 @@
     } = window.JumpmapTestPhysicsUtils;
 
     let rafId = null;
+    const physicsClock = createPhysicsClock();
     let obstacleCache = null;
     const backgroundLayerStyleCache = new WeakMap();
     const keyboardState = { left: false, right: false };
@@ -2173,10 +2193,16 @@
 
     const startTestLoop = () => {
       stopTestLoop();
-      const LOOP_FPS = 60;
-      const dt = 1 / LOOP_FPS;
+      physicsClock.reset();
+      const dt = 1 / 60;
 
-      const loop = () => {
+      const loop = (timestamp) => {
+        if (document.hidden) {
+          physicsClock.reset();
+          rafId = requestAnimationFrame(loop);
+          return;
+        }
+        const ticks = physicsClock.advance(timestamp);
         const views = getViews();
         const frameNow = Date.now();
         const metrics = getPlayerMetrics();
@@ -2189,97 +2215,99 @@
         if (!obstacleCache) {
           obstacleCache = collectObstacleBounds({ objects: state.objects, localPointToWorld });
         }
-        views.forEach((playerView) => {
-          const ps = playerView.state;
-          const vi = playerView.virtualInput || { left: false, right: false };
-          const useKeyboard = playerView === views[0];
-          const quizState = getQuizState(playerView);
-          const now = frameNow;
-          const quizBlocking = quizState.phase !== 'idle';
-          const startGuideBlocking = isStartGuideBlocking(playerView, now);
-          const controlBlocking = quizBlocking || startGuideBlocking;
-          const playerId = getBridgePlayerId(playerView.index);
-          const zoneId = getBridgeZoneId(playerView.index);
-          const gaugeNow = getPlayerGauge(playerView.index);
-          const wasOnGround = !!ps.onGround;
-          const prevX = ps.x;
-          const prevJumpsUsed = ps.jumpsUsed || 0;
-          const prevJumpedFromGround = !!ps.jumpedFromGround;
+        for (let tick = 0; tick < ticks; tick++) {
+          views.forEach((playerView) => {
+            const ps = playerView.state;
+            const vi = playerView.virtualInput || { left: false, right: false };
+            const useKeyboard = playerView === views[0];
+            const quizState = getQuizState(playerView);
+            const now = frameNow;
+            const quizBlocking = quizState.phase !== 'idle';
+            const startGuideBlocking = isStartGuideBlocking(playerView, now);
+            const controlBlocking = quizBlocking || startGuideBlocking;
+            const playerId = getBridgePlayerId(playerView.index);
+            const zoneId = getBridgeZoneId(playerView.index);
+            const gaugeNow = getPlayerGauge(playerView.index);
+            const wasOnGround = !!ps.onGround;
+            const prevX = ps.x;
+            const prevJumpsUsed = ps.jumpsUsed || 0;
+            const prevJumpedFromGround = !!ps.jumpedFromGround;
 
-          const wantLeft = !!vi.left || (useKeyboard && keyboardState.left);
-          const wantRight = !!vi.right || (useKeyboard && keyboardState.right);
-          ps.input.left = controlBlocking ? false : wantLeft;
-          ps.input.right = controlBlocking ? false : wantRight;
-          const hadMoveInput = !!ps.input.left || !!ps.input.right;
+            const wantLeft = !!vi.left || (useKeyboard && keyboardState.left);
+            const wantRight = !!vi.right || (useKeyboard && keyboardState.right);
+            ps.input.left = controlBlocking ? false : wantLeft;
+            ps.input.right = controlBlocking ? false : wantRight;
+            const hadMoveInput = !!ps.input.left || !!ps.input.right;
 
-          if (controlBlocking) {
-            ps.input.jumpQueued = false;
-            ps.input.jumpHeld = false;
-            ps.input.jumpLock = false;
-          } else if (ps.input.jumpQueued && gaugeNow <= 0) {
-            const wantsGroundJump = wasOnGround;
-            if (wantsGroundJump) {
+            if (controlBlocking) {
               ps.input.jumpQueued = false;
               ps.input.jumpHeld = false;
               ps.input.jumpLock = false;
-            }
-          }
-
-          if (!controlBlocking && gaugeNow <= 0 && wasOnGround) {
-            ps.input.left = false;
-            ps.input.right = false;
-          }
-
-          stepPlayerState({
-            playerState: ps,
-            dt,
-            moveSpeed,
-            physics: tunedPhysics,
-            metrics,
-            playerHitboxPolygon,
-            map: state.map,
-            objects: state.objects,
-            obstacles: obstacleCache,
-            worldPointToLocal,
-            localPointToWorld
-          });
-
-          const movedOnGround =
-            !controlBlocking &&
-            hadMoveInput &&
-            (Math.abs(ps.x - prevX) > 0.001) &&
-            (ps.onGround || wasOnGround);
-          if (movedOnGround && typeof integration.consumeAction === 'function') {
-            integration.consumeAction(
-              'move',
-              { dtSec: dt, playerId, zoneId, onGround: !!ps.onGround },
-              { playerId, zoneId, source: 'jumpmap-test-runtime', timestamp: now }
-            );
-          }
-
-          const nextJumpsUsed = ps.jumpsUsed || 0;
-          if (!controlBlocking && nextJumpsUsed > prevJumpsUsed && typeof integration.consumeAction === 'function') {
-            const action = prevJumpsUsed === 0 ? 'jump' : 'doubleJump';
-            integration.consumeAction(
-              action,
-              { playerId, zoneId, onGroundBefore: wasOnGround },
-              { playerId, zoneId, source: 'jumpmap-test-runtime', timestamp: now }
-            );
-            if (playerView?.sessionStats) {
-              if (action === 'doubleJump') {
-                playerView.sessionStats.doubleJumps = (Number(playerView.sessionStats.doubleJumps) || 0) + 1;
-              } else {
-                playerView.sessionStats.jumps = (Number(playerView.sessionStats.jumps) || 0) + 1;
+            } else if (ps.input.jumpQueued && gaugeNow <= 0) {
+              const wantsGroundJump = wasOnGround;
+              if (wantsGroundJump) {
+                ps.input.jumpQueued = false;
+                ps.input.jumpHeld = false;
+                ps.input.jumpLock = false;
               }
             }
-          }
 
-          const currentHeight = getPlayerHeightValue(ps, metrics);
-          const best = Math.max(Number(ps.maxHeight) || 0, currentHeight);
-          ps.maxHeight = best;
-          const groundedForSprite = hasSpriteGroundContact(ps, metrics, obstacleCache, playerHitboxPolygon);
-          ps._spriteKey = getSpriteKeyForState(ps, dt, { groundedForSprite });
-        });
+            if (!controlBlocking && gaugeNow <= 0 && wasOnGround) {
+              ps.input.left = false;
+              ps.input.right = false;
+            }
+
+            stepPlayerState({
+              playerState: ps,
+              dt,
+              moveSpeed,
+              physics: tunedPhysics,
+              metrics,
+              playerHitboxPolygon,
+              map: state.map,
+              objects: state.objects,
+              obstacles: obstacleCache,
+              worldPointToLocal,
+              localPointToWorld
+            });
+
+            const movedOnGround =
+              !controlBlocking &&
+              hadMoveInput &&
+              (Math.abs(ps.x - prevX) > 0.001) &&
+              (ps.onGround || wasOnGround);
+            if (movedOnGround && typeof integration.consumeAction === 'function') {
+              integration.consumeAction(
+                'move',
+                { dtSec: dt, playerId, zoneId, onGround: !!ps.onGround },
+                { playerId, zoneId, source: 'jumpmap-test-runtime', timestamp: now }
+              );
+            }
+
+            const nextJumpsUsed = ps.jumpsUsed || 0;
+            if (!controlBlocking && nextJumpsUsed > prevJumpsUsed && typeof integration.consumeAction === 'function') {
+              const action = prevJumpsUsed === 0 ? 'jump' : 'doubleJump';
+              integration.consumeAction(
+                action,
+                { playerId, zoneId, onGroundBefore: wasOnGround },
+                { playerId, zoneId, source: 'jumpmap-test-runtime', timestamp: now }
+              );
+              if (playerView?.sessionStats) {
+                if (action === 'doubleJump') {
+                  playerView.sessionStats.doubleJumps = (Number(playerView.sessionStats.doubleJumps) || 0) + 1;
+                } else {
+                  playerView.sessionStats.jumps = (Number(playerView.sessionStats.jumps) || 0) + 1;
+                }
+              }
+            }
+
+            const currentHeight = getPlayerHeightValue(ps, metrics);
+            const best = Math.max(Number(ps.maxHeight) || 0, currentHeight);
+            ps.maxHeight = best;
+            const groundedForSprite = hasSpriteGroundContact(ps, metrics, obstacleCache, playerHitboxPolygon);
+            ps._spriteKey = getSpriteKeyForState(ps, dt, { groundedForSprite });
+          });
+        }
 
         views.forEach((playerView, viewIndex) => {
           const view = playerView.view;
@@ -2579,6 +2607,7 @@
     };
 
     const onVisibilityChange = () => {
+      physicsClock.reset();
       if (document.hidden) clearAllInputs();
     };
 
@@ -2596,5 +2625,5 @@
     };
   };
 
-  window.JumpmapTestRuntime = { create };
+  window.JumpmapTestRuntime = { create, createPhysicsClock };
 })();
